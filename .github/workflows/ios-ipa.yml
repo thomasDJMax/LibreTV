@@ -11,6 +11,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ios-ipa-build
+  cancel-in-progress: true
+
 jobs:
   build-ipa:
     runs-on: macos-15
@@ -24,7 +28,10 @@ jobs:
 
       - name: Generate Xcode project
         working-directory: ios
-        run: xcodegen generate
+        run: |
+          set -o pipefail
+          xcodegen generate 2>&1 | tee "$RUNNER_TEMP/xcodegen.log"
+          grep -q "Unknown key" "$RUNNER_TEMP/xcodegen.log" && echo "::warning::xcodegen reported unknown keys"
 
       - name: Build unsigned app
         working-directory: ios
@@ -33,20 +40,33 @@ jobs:
           xcodebuild \
             -project LibreTV.xcodeproj \
             -scheme LibreTV \
-            -sdk iphoneos \
             -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/dd" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tail -40
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log" | tail -60
+
+      - name: Inspect built app
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/dd/Build/Products/Release-iphoneos/LibreTV.app"
+          test -d "$APP"
+          echo "--- bundle contents ---"
+          ls -la "$APP"
+          echo "--- CFBundleIdentifier / icons / version ---"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIcons' "$APP/Info.plist" || echo "NO CFBundleIcons (icon missing)"
+          echo "--- architectures ---"
+          lipo -info "$APP/LibreTV" || true
 
       - name: Package unsigned IPA
         run: |
           set -euo pipefail
           APP="$RUNNER_TEMP/dd/Build/Products/Release-iphoneos/LibreTV.app"
-          test -d "$APP"
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
           mkdir -p "$RUNNER_TEMP/Payload"
           rm -rf "$RUNNER_TEMP/Payload/LibreTV.app"
           cp -R "$APP" "$RUNNER_TEMP/Payload/"
@@ -54,14 +74,25 @@ jobs:
           rm -f LibreTV-unsigned.ipa
           zip -qry LibreTV-unsigned.ipa Payload
           ls -l LibreTV-unsigned.ipa
-          unzip -l LibreTV-unsigned.ipa | head -20
+          unzip -l LibreTV-unsigned.ipa | head -25
 
-      - name: Upload artifact
+      - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: LibreTV-unsigned-ipa
           path: ${{ runner.temp }}/LibreTV-unsigned.ipa
           retention-days: 90
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            ${{ runner.temp }}/xcodebuild.log
+            ${{ runner.temp }}/xcodegen.log
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: Publish IPA to ios-ipa branch
         env:
@@ -82,10 +113,10 @@ jobs:
             echo "created new ios-ipa branch"
           fi
           cp LibreTV-unsigned.ipa ipa-branch/LibreTV-unsigned.ipa
-          cp LibreTV-unsigned.ipa ipa-branch/LibreTV-unsigned-$(date -u +%Y%m%d).ipa
+          cp LibreTV-unsigned.ipa "ipa-branch/LibreTV-unsigned-$(date -u +%Y%m%d).ipa"
           cd ipa-branch
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git commit -m "build: LibreTV unsigned IPA $(date -u +%Y%m%d-%H%M%S)" || echo "nothing to commit"
-          git push origin HEAD:refs/heads/ios-ipa
+          git push --force origin HEAD:refs/heads/ios-ipa
