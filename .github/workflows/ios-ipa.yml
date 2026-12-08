@@ -1,0 +1,91 @@
+name: ios-ipa
+
+on:
+  push:
+    branches: [ios-app]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios-ipa.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project LibreTV.xcodeproj \
+            -scheme LibreTV \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tail -40
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/dd/Build/Products/Release-iphoneos/LibreTV.app"
+          test -d "$APP"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          rm -rf "$RUNNER_TEMP/Payload/LibreTV.app"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP"
+          rm -f LibreTV-unsigned.ipa
+          zip -qry LibreTV-unsigned.ipa Payload
+          ls -l LibreTV-unsigned.ipa
+          unzip -l LibreTV-unsigned.ipa | head -20
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LibreTV-unsigned-ipa
+          path: ${{ runner.temp }}/LibreTV-unsigned.ipa
+          retention-days: 90
+
+      - name: Publish IPA to ios-ipa branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          AUTH="https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git"
+          if git clone --depth 1 --branch ios-ipa "$AUTH" ipa-branch 2>/dev/null; then
+            echo "cloned existing ios-ipa branch"
+          else
+            rm -rf ipa-branch
+            git clone --depth 1 "$AUTH" ipa-branch
+            cd ipa-branch
+            git checkout --orphan ios-ipa
+            git rm -rf . >/dev/null 2>&1 || true
+            cd ..
+            echo "created new ios-ipa branch"
+          fi
+          cp LibreTV-unsigned.ipa ipa-branch/LibreTV-unsigned.ipa
+          cp LibreTV-unsigned.ipa ipa-branch/LibreTV-unsigned-$(date -u +%Y%m%d).ipa
+          cd ipa-branch
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "build: LibreTV unsigned IPA $(date -u +%Y%m%d-%H%M%S)" || echo "nothing to commit"
+          git push origin HEAD:refs/heads/ios-ipa
