@@ -31,7 +31,10 @@ jobs:
         run: |
           set -o pipefail
           xcodegen generate 2>&1 | tee "$RUNNER_TEMP/xcodegen.log"
-          grep -q "Unknown key" "$RUNNER_TEMP/xcodegen.log" && echo "::warning::xcodegen reported unknown keys"
+          if grep -q "Unknown key" "$RUNNER_TEMP/xcodegen.log"; then
+            echo "::warning::xcodegen ignored unknown keys - check project.yml"
+          fi
+          echo "project generated"
 
       - name: Build unsigned app
         working-directory: ios
